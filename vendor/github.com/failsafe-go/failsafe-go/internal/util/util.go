@@ -3,6 +3,7 @@ package util
 import (
 	"context"
 	"math"
+	"math/rand/v2"
 	"reflect"
 	"time"
 )
@@ -13,7 +14,7 @@ type number interface {
 
 func noop(_ error) {}
 
-var errorType = reflect.TypeOf((*error)(nil)).Elem()
+var errorType = reflect.TypeFor[error]()
 
 // ErrorTypesMatch indicates whether the err or any unwrapped causes of the err are assignable to the target type. This is
 // similar to the test that errors.As performs, but does not actually assign a value and allows a non-pointer target.
@@ -87,6 +88,8 @@ func MergeContexts(ctx1, ctx2 context.Context) (context.Context, context.CancelC
 	}
 	go func() {
 		select {
+		case <-ctx.Done():
+			return
 		case <-ctx1.Done():
 			cancel(ctx1.Err())
 		case <-ctx2.Done():
@@ -140,6 +143,14 @@ func AppliesToAny[A any, B any](biPredicates []func(A, B) bool, value1 A, value2
 	return false
 }
 
+// IsSame returns whether a and b are the same comparable value, such as the same pointer. Values that aren't comparable,
+// such as slices, are never the same.
+func IsSame[T any](a, b T) bool {
+	av, bv := any(a), any(b)
+	t := reflect.TypeOf(av)
+	return t != nil && t == reflect.TypeOf(bv) && t.Comparable() && av == bv
+}
+
 // RoundDown returns the input rounded down to the nearest interval.
 func RoundDown[T number](input T, interval T) T {
 	return input - input%interval
@@ -161,6 +172,15 @@ func RandomDelayFactor[T number](delay T, jitterFactor float64, random float64) 
 	return T(float64(delay) * randomFactor)
 }
 
+func ApplyJitter[T number](delay T, jitter T, jitterFactor float64) T {
+	if jitter != 0 {
+		delay = RandomDelay(delay, jitter, rand.Float64())
+	} else if jitterFactor != 0 {
+		delay = RandomDelayFactor(delay, jitterFactor, rand.Float64())
+	}
+	return delay
+}
+
 // Smooth returns a value that is decreased by some portion of the oldValue, and increased by some portion of the
 // newValue, based on the factor.
 func Smooth(oldValue, newValue, factor float64) float64 {
@@ -170,7 +190,7 @@ func Smooth(oldValue, newValue, factor float64) float64 {
 var log10Values []int
 
 func init() {
-	for i := 0; i < 100; i++ {
+	for range 100 {
 		log10Values = append(log10Values, 1)
 	}
 	for i := 100; i < 1000; i++ {
@@ -226,4 +246,17 @@ func (s *wallClockStopwatch) Reset() {
 
 func Round(v float64) float64 {
 	return math.Round(v*100) / 100
+}
+
+// ReleaseOnPanic returns the result of fn, calling release first if fn panics. The panic is not recovered.
+func ReleaseOnPanic[T any](fn func() T, release func()) T {
+	returned := false
+	defer func() {
+		if !returned {
+			release()
+		}
+	}()
+	result := fn()
+	returned = true
+	return result
 }

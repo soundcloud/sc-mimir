@@ -3,6 +3,7 @@ package circuitbreaker
 import (
 	"context"
 	"errors"
+	"math/rand/v2"
 	"sync"
 	"time"
 
@@ -46,9 +47,10 @@ CircuitBreaker is a policy that temporarily blocks execution when a configured n
 breakers have three states: closed, open, and half-open. When a circuit breaker is in the ClosedState (default),
 executions are allowed. If a configurable number of failures occur, optionally over some time period, the circuit
 breaker transitions to OpenState. In the OpenState a circuit breaker will fail executions with ErrOpen.
-After a configurable delay, the circuit breaker will transition to HalfOpenState. In the HalfOpenState a configurable
-number of trial executions will be allowed, after which the circuit breaker will transition to either ClosedState or
-OpenState depending on how many were successful.
+After a configurable delay, the circuit breaker will transition to HalfOpenState. The delay can be fixed, computed via a
+DelayFunc, or randomized, and can be jittered to desynchronize the half-open probes of breakers that opened together. In
+the HalfOpenState a configurable number of trial executions will be allowed, after which the circuit breaker will
+transition to either ClosedState or OpenState depending on how many were successful.
 
 A circuit breaker can be count based or time based:
 
@@ -94,6 +96,9 @@ type CircuitBreaker[R any] interface {
 
 	// TryAcquirePermit tries to acquire a permit to use the circuit breaker and returns whether a permit was acquired.
 	// Permission will be automatically released when a result or failure is recorded.
+	//
+	// Results recorded directly are applied to the circuit breaker's current state, so callers should only record
+	// results for permits they acquired in that state. Executions run through failsafe.With handle this automatically.
 	TryAcquirePermit() bool
 
 	// RecordResult records an execution result as a success or failure based on the failure handling configuration.
@@ -299,11 +304,7 @@ func (cb *circuitBreaker[R]) transitionTo(newState State, exec failsafe.Executio
 		case ClosedState:
 			cb.state = newClosedState(cb)
 		case OpenState:
-			delay := cb.ComputeDelay(exec)
-			if delay == -1 {
-				delay = cb.Delay
-			}
-			cb.state = newOpenState(cb, cb.state, delay)
+			cb.state = newOpenState(cb, cb.state, cb.getDelay(exec))
 		case HalfOpenState:
 			cb.state = newHalfOpenState(cb)
 		}
@@ -359,6 +360,66 @@ func (m *eventMetrics) SuccessRate() float64 {
 // Requires external locking.
 func (cb *circuitBreaker[R]) tryAcquirePermit() bool {
 	return cb.state.tryAcquirePermit()
+}
+
+// acquirePermit tries to acquire a permit and returns the state that granted it, else nil. The state is used later to
+// verify that the breaker hasn't changed state before recording an execution result.
+func (cb *circuitBreaker[R]) acquirePermit() circuitState[R] {
+	cb.mu.Lock()
+	defer cb.mu.Unlock()
+	if !cb.tryAcquirePermit() {
+		return nil
+	}
+	// Read after acquiring, since acquiring may transition from an open to a half-open state
+	return cb.state
+}
+
+// recordSuccessInState records a success if the breaker is still in the admitted state. Otherwise the result is
+// dropped, since the current state did not admit the execution and has no permit for it.
+func (cb *circuitBreaker[R]) recordSuccessInState(admitted circuitState[R]) {
+	cb.mu.Lock()
+	defer cb.mu.Unlock()
+	if cb.state == admitted {
+		cb.recordSuccess()
+	}
+}
+
+// recordFailureInState records a failure if the breaker is still in the admitted state. Otherwise the result is
+// dropped, since the current state did not admit the execution and has no permit for it.
+func (cb *circuitBreaker[R]) recordFailureInState(admitted circuitState[R], exec failsafe.Execution[R]) {
+	cb.mu.Lock()
+	defer cb.mu.Unlock()
+	if cb.state == admitted {
+		cb.recordFailure(exec)
+	}
+}
+
+// releasePermitInState returns a permit without recording a result, if the breaker is still in the admitted state.
+// Otherwise there's nothing to release, since the current state did not admit the execution.
+func (cb *circuitBreaker[R]) releasePermitInState(admitted circuitState[R]) {
+	cb.mu.Lock()
+	defer cb.mu.Unlock()
+	if cb.state == admitted {
+		cb.state.releasePermit()
+	}
+}
+
+// getDelay returns the delay to wait in the OpenState before transitioning to HalfOpenState. It resolves the base
+// delay from the DelayFunc, else the fixed delay, else a configured random delay range, and then applies any configured
+// jitter. Jitter desynchronizes the half-open probes of many breakers that opened at the same time.
+func (cb *circuitBreaker[R]) getDelay(exec failsafe.Execution[R]) time.Duration {
+	var delay time.Duration
+	if computed := cb.ComputeDelay(exec); computed != -1 {
+		delay = computed
+	} else if cb.Delay != 0 {
+		delay = cb.Delay
+	} else if cb.delayMin != 0 && cb.delayMax != 0 {
+		delay = time.Duration(util.RandomDelayInRange(cb.delayMin.Nanoseconds(), cb.delayMax.Nanoseconds(), rand.Float64()))
+	}
+	if delay != 0 {
+		delay = util.ApplyJitter(delay, cb.jitter, cb.jitterFactor)
+	}
+	return max(0, delay)
 }
 
 // Opens the circuit breaker and considers the execution when computing the delay before the circuit breaker
