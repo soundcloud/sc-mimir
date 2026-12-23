@@ -25,6 +25,9 @@ type circuitState[R any] interface {
 	remainingDelay() time.Duration
 	tryAcquirePermit() bool
 	checkThresholdAndReleasePermit(exec failsafe.Execution[R])
+
+	// releasePermit returns a permit that was acquired but will never be recorded, without recording a result.
+	releasePermit()
 }
 
 type closedState[R any] struct {
@@ -57,6 +60,9 @@ func (s *closedState[R]) tryAcquirePermit() bool {
 	return true
 }
 
+func (s *closedState[R]) releasePermit() {
+}
+
 // Checks to see if the executions and failure thresholds have been exceeded, opening the circuit if so.
 func (s *closedState[R]) checkThresholdAndReleasePermit(exec failsafe.Execution[R]) {
 	// Execution threshold can only be set for time based thresholding
@@ -73,7 +79,7 @@ func (s *closedState[R]) checkThresholdAndReleasePermit(exec failsafe.Execution[
 type openState[R any] struct {
 	breaker *circuitBreaker[R]
 	util.ExecutionStats
-	startTime int64
+	startTime time.Time
 	delay     time.Duration
 }
 
@@ -81,7 +87,7 @@ func newOpenState[R any](breaker *circuitBreaker[R], previousState circuitState[
 	return &openState[R]{
 		breaker:        breaker,
 		ExecutionStats: previousState,
-		startTime:      breaker.clock.Now().UnixNano(),
+		startTime:      breaker.clock.Now(),
 		delay:          delay,
 	}
 }
@@ -91,12 +97,11 @@ func (s *openState[R]) state() State {
 }
 
 func (s *openState[R]) remainingDelay() time.Duration {
-	elapsedTime := s.breaker.clock.Now().UnixNano() - s.startTime
-	return max(0, s.delay-time.Duration(elapsedTime))
+	return max(0, s.delay-s.breaker.clock.Now().Sub(s.startTime))
 }
 
 func (s *openState[R]) tryAcquirePermit() bool {
-	if s.breaker.clock.Now().UnixNano()-s.startTime >= s.delay.Nanoseconds() {
+	if s.breaker.clock.Now().Sub(s.startTime) >= s.delay {
 		s.breaker.halfOpen()
 		return s.breaker.tryAcquirePermit()
 	}
@@ -104,6 +109,9 @@ func (s *openState[R]) tryAcquirePermit() bool {
 }
 
 func (s *openState[R]) checkThresholdAndReleasePermit(_ failsafe.Execution[R]) {
+}
+
+func (s *openState[R]) releasePermit() {
 }
 
 type halfOpenState[R any] struct {
@@ -141,6 +149,10 @@ func (s *halfOpenState[R]) tryAcquirePermit() bool {
 		return true
 	}
 	return false
+}
+
+func (s *halfOpenState[R]) releasePermit() {
+	s.permittedExecutions++
 }
 
 /*
